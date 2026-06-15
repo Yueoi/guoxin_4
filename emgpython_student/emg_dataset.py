@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_GESTURES = ("front", "back", "left", "right")
+DEFAULT_GESTURES = ("relax", "grip", "open")
 DEFAULT_CHANNEL_COUNT = 2
 DATASET_FORMAT_VERSION = 1
 
