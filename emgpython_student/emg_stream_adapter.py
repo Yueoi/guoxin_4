@@ -182,6 +182,28 @@ class EMGStream:
         if duration_sec <= 0:
             raise ValueError("duration_sec must be positive")
 
-        n_samples = int(round(duration_sec * self.sample_rate_hz))
-        timeout = timeout_sec if timeout_sec is not None else max(duration_sec * 2.0, 1.0)
-        return self.read_samples(n_samples, device_index=device_index, timeout_sec=timeout)
+        index = self._resolve_device_index(device_index)
+        deadline = monotonic() + duration_sec
+        chunks: list[np.ndarray] = []
+
+        while monotonic() < deadline:
+            self._pump_once()
+            ads_data = self._ads_data_list[index]
+            source = ads_data.chx_val if self.use_filtered else ads_data.chx_raw
+            cursor = self._cursors[index]
+            available = source.shape[0] - cursor
+            if available > 0:
+                block = np.asarray(source[cursor:], dtype=np.float64).copy()
+                self._cursors[index] = source.shape[0]
+                chunks.append(block)
+            sleep(self.poll_interval_sec)
+
+        self._pump_once()
+        tail = self.read_available(device_index=device_index)
+        if tail.size:
+            chunks.append(tail)
+
+        if not chunks:
+            timeout = timeout_sec if timeout_sec is not None else max(duration_sec * 2.0, 1.0)
+            return self.read_samples(1, device_index=device_index, timeout_sec=timeout)
+        return np.vstack(chunks)

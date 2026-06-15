@@ -19,6 +19,11 @@ def make_emg_frame(sample_pairs: list[list[float]]) -> bytes:
     return bytes([0xA5, frame_len_byte, address, check_byte]) + payload + bytes([0x5A])
 
 
+def make_aa55_value_frame(value: int) -> bytes:
+    payload = int(value).to_bytes(4, byteorder="little", signed=True)
+    return bytes([0xAA, 0x55, 0x02, 0x04]) + payload + bytes([0x00, 0x00])
+
+
 class FakeSerial:
     def __init__(self, frames: list[bytes], chunk_size: int = 128):
         self._buffer = bytearray().join(frames)
@@ -88,6 +93,22 @@ class EmgStreamAdapterTests(unittest.TestCase):
         self.assertEqual(block.dtype, np.float64)
         np.testing.assert_allclose(block[0], [0.0, 1000.0])
         np.testing.assert_allclose(block[-1], [249.0, 1249.0])
+
+    def test_ads_data_accepts_aa55_int32_value_pairs(self):
+        ads_data = AdsData(rate=500, filter_switch=False)
+        frames = b"".join(
+            [
+                make_aa55_value_frame(100),
+                make_aa55_value_frame(-200),
+                make_aa55_value_frame(300),
+                make_aa55_value_frame(-400),
+            ]
+        )
+
+        ads_data.data_unpack(frames)
+
+        self.assertEqual(ads_data.chx_raw.shape, (2, 2))
+        np.testing.assert_allclose(ads_data.chx_raw, [[100.0, -200.0], [300.0, -400.0]])
 
 
 if __name__ == "__main__":

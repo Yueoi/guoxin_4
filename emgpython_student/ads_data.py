@@ -45,6 +45,8 @@ class AdsData:
         self._logged_first_parse = False
         # 两个通道的 EMG 滤波器实例
         self._emg_filters = [EmgFilter(), EmgFilter()]
+        # 兼容部分固件输出的 AA55 单值帧：连续两个 int32 组成为一行双通道数据
+        self._aa55_pending_value: float | None = None
 
     # 清空所有数据：重置缓存、波形数据、计数器、滤波器
     def clear(self):
@@ -58,6 +60,7 @@ class AdsData:
         self.frame_count = 0
         # 重置两个通道的滤波器
         self._emg_filters = [EmgFilter(), EmgFilter()]
+        self._aa55_pending_value = None
 
     # 调试用：只打印【第一次】收到的串口原始数据，避免刷屏
     def _log_first_packet(self, data_in: bytes | bytearray):
@@ -106,6 +109,14 @@ class AdsData:
 
         # 循环解析：剩余数据长度 > 5 才可能是有效帧
         while (data_len - addr_n) > 5:
+            # 兼容 AA 55 开头的数据帧：AA 55 type len payload crc16
+            aa55_len = self._try_parse_aa55_frame(data, addr_n, data_len)
+            if aa55_len == 0:
+                break
+            if aa55_len:
+                addr_n += aa55_len
+                continue
+
             # 先尝试跳过指令帧（0xAA）
             skipped = self._try_skip_cmd_frame(data, addr_n, data_len)
             if skipped:
@@ -164,6 +175,46 @@ class AdsData:
             if raw_std < 1.0:
                 print("  提示: 原始信号几乎无变化，请检查电极接触与设备连接")
 
+    def _try_parse_aa55_frame(self, data: bytearray, addr_n: int, data_len: int) -> int | None:
+        """Parse AA55 frames used by some STM32 firmwares.
+
+        Observed frame shape:
+            AA 55 02 04 <signed int32 little-endian> <crc16>
+
+        The firmware sends one int32 value per frame, so we combine every two
+        values into one (CH1, CH2) sample row.
+        """
+        if data[addr_n] != 0xAA:
+            return None
+        if (data_len - addr_n) < 2:
+            return 0
+        if data[addr_n + 1] != 0x55:
+            return None
+        if (data_len - addr_n) < 6:
+            return 0
+
+        frame_type = data[addr_n + 2]
+        payload_len = data[addr_n + 3]
+        frame_len = 2 + 1 + 1 + payload_len + 2
+        if frame_len < 6 or frame_len > 64:
+            return 1
+        if frame_len > (data_len - addr_n):
+            return 0
+
+        payload_start = addr_n + 4
+        payload = data[payload_start : payload_start + payload_len]
+        if frame_type == 0x02 and payload_len == 4:
+            value = float(np.frombuffer(bytes(payload), dtype="<i4")[0])
+            if self._aa55_pending_value is None:
+                self._aa55_pending_value = value
+            else:
+                raw_block = np.asarray([[self._aa55_pending_value, value]], dtype=np.float64)
+                self._append_raw_block(raw_block)
+                self._aa55_pending_value = None
+                self.frame_count += 1
+
+        return frame_len
+
     # 内部帧解析：根据帧类型分发处理（版本、采样率、肌电原始数据）
     def _frame_unpack(self, frame: bytearray | bytes | list):
         # 帧类型：对应 AdsCmd 里的地址
@@ -215,32 +266,40 @@ class AdsData:
         # 从字节流中解析出 float32 类型的肌电数据
         emg_data = np.frombuffer(bytes(frame[4 : 4 + n * 4]), dtype=np.float32)
 
-        # 临时存储本帧的原始数据和滤波数据
+        # 临时存储本帧的原始数据
         raw_rows = []
-        filtered_rows = []
         # 每2个float为一组（CH1 + CH2）
         for i in range(n // 2):
             raw_pair = []
-            filt_pair = []
             # 遍历两个通道
             for ch in range(2):
                 # 取出原始值
                 raw_val = float(emg_data[i * 2 + ch])
                 raw_pair.append(raw_val)
-                # 判断是否滤波
-                if self.filter_switch:
-                    # 用对应通道的滤波器处理
-                    filt_val = self._emg_filters[ch].process_sample(self.rate, raw_val)
-                else:
-                    # 关闭滤波，直接使用原始值
-                    filt_val = raw_val
-                filt_pair.append(filt_val)
             # 加入本帧临时列表
             raw_rows.append(raw_pair)
-            filtered_rows.append(filt_pair)
 
         # 转为 numpy 数组，方便后续拼接
         raw_block = np.asarray(raw_rows, dtype=np.float64)
+        self._append_raw_block(raw_block)
+
+    def _append_raw_block(self, raw_block: np.ndarray):
+        if raw_block.size == 0:
+            return
+
+        filtered_rows = []
+        for row in raw_block:
+            filt_pair = []
+            for ch in range(2):
+                raw_val = float(row[ch])
+                if self.filter_switch:
+                    filt_val = self._emg_filters[ch].process_sample(self.rate, raw_val)
+                else:
+                    filt_val = raw_val
+                filt_pair.append(filt_val)
+
+            filtered_rows.append(filt_pair)
+
         filt_block = np.asarray(filtered_rows, dtype=np.float64)
 
         # 第一次数据：直接赋值
