@@ -1,212 +1,245 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from typing import Iterable
 
 import numpy as np
+from scipy import signal
 
-DEFAULT_FEATURES = ("rms", "mav", "wl", "zc", "ssc", "var", "ar", "mpf")
-SUPPORTED_FEATURES = frozenset(DEFAULT_FEATURES)
+from ads_filter import EmgFilter
+
+DEFAULT_WINDOW_SIZE = 200
+DEFAULT_STRIDE = 150
+DEFAULT_SAMPLE_RATE = 500
+DEFAULT_CHANNEL_COUNT = 2
+DEFAULT_INACTIVE_STD_THRESHOLD = 1e-9
 
 
-def _validate_window(window: np.ndarray) -> np.ndarray:
+def normalize_gesture_label(label: str) -> str:
+    text = str(label).strip().lower()
+    if text in {"fist", "grip"}:
+        return "grip"
+    if text in {"open", "hand_open"}:
+        return "open"
+    if text in {"relax", "rest"}:
+        return "relax"
+    return text
+
+
+def make_windows(data: np.ndarray, window_size: int, stride: int) -> np.ndarray:
+    array = np.asarray(data, dtype=np.float64)
+    if array.ndim != 2:
+        raise ValueError(f"data must be 2D, got shape {array.shape}")
+    if window_size <= 0 or stride <= 0:
+        raise ValueError("window_size and stride must be positive")
+    if array.shape[0] < window_size:
+        return np.empty((0, window_size, array.shape[1]), dtype=np.float64)
+
+    windows = []
+    for start in range(0, array.shape[0] - window_size + 1, stride):
+        windows.append(array[start : start + window_size])
+    return np.asarray(windows, dtype=np.float64)
+
+
+def select_active_channels(
+    segments: Iterable[np.ndarray],
+    *,
+    std_threshold: float = DEFAULT_INACTIVE_STD_THRESHOLD,
+) -> list[int]:
+    active: list[int] | None = None
+    for segment in segments:
+        array = np.asarray(segment, dtype=np.float64)
+        if array.ndim != 2 or array.shape[0] == 0:
+            continue
+        current = [idx for idx, value in enumerate(np.std(array, axis=0)) if value > std_threshold]
+        if active is None:
+            active = current
+        else:
+            active = sorted(set(active) | set(current))
+    return active or [0]
+
+
+def preprocess_window(window: np.ndarray, active_channels: list[int] | None = None) -> np.ndarray:
     data = np.asarray(window, dtype=np.float64)
     if data.ndim != 2:
-        raise ValueError(f"window must be a 2D array, got shape {data.shape}")
-    if data.shape[0] < 2:
-        raise ValueError("window must contain at least two samples")
-    if not np.isfinite(data).all():
-        raise ValueError("window contains NaN or infinite values")
-    return data
+        raise ValueError(f"window must be 2D, got shape {data.shape}")
+    if active_channels is not None:
+        data = data[:, active_channels]
+    # Remove the large DC offset that appears in raw ADS samples.
+    return data - np.mean(data, axis=0, keepdims=True)
 
 
-def _normalize_features(enabled_features: Iterable[str] | None) -> tuple[str, ...]:
-    names = tuple(DEFAULT_FEATURES if enabled_features is None else enabled_features)
-    if not names:
-        raise ValueError("enabled_features must contain at least one feature")
-    unknown = [name for name in names if name not in SUPPORTED_FEATURES]
-    if unknown:
-        raise ValueError(f"unsupported feature names: {unknown}")
-    return names
+def apply_project_filters(segment: np.ndarray, sample_rate: int) -> np.ndarray:
+    data = np.asarray(segment, dtype=np.float64)
+    if data.ndim != 2:
+        raise ValueError(f"segment must be 2D, got shape {data.shape}")
+    filters = [EmgFilter() for _ in range(data.shape[1])]
+    output = np.empty_like(data, dtype=np.float64)
+    for row_index, row in enumerate(data):
+        for channel_index in range(data.shape[1]):
+            output[row_index, channel_index] = filters[channel_index].process_sample(sample_rate, float(row[channel_index]))
+    return output
 
 
-def feature_rms(window: np.ndarray) -> np.ndarray:
-    data = _validate_window(window)
-    return np.sqrt(np.mean(data**2, axis=0))
-
-
-def feature_mav(window: np.ndarray) -> np.ndarray:
-    data = _validate_window(window)
-    return np.mean(np.abs(data), axis=0)
-
-
-def feature_wl(window: np.ndarray) -> np.ndarray:
-    data = _validate_window(window)
-    return np.sum(np.abs(np.diff(data, axis=0)), axis=0) / data.shape[0]
-
-
-def feature_zc(window: np.ndarray, threshold: float = 1e-6) -> np.ndarray:
-    data = _validate_window(window)
-    left = data[:-1]
-    right = data[1:]
-    crossings = (left * right) < 0.0
-    large_enough = np.abs(right - left) > threshold
-    return np.sum(crossings & large_enough, axis=0) / data.shape[0]
-
-
-def feature_ssc(window: np.ndarray, threshold: float = 1e-6) -> np.ndarray:
-    data = _validate_window(window)
-    if data.shape[0] < 3:
-        return np.zeros(data.shape[1], dtype=np.float64)
-    diff1 = data[2:] - data[1:-1]
-    diff2 = data[1:-1] - data[:-2]
-    same_direction = (diff1 * diff2) > 0.0
-    large_enough = (np.abs(diff1) > threshold) | (np.abs(diff2) > threshold)
-    return np.sum(same_direction & large_enough, axis=0) / data.shape[0]
-
-
-def feature_var(window: np.ndarray) -> np.ndarray:
-    data = _validate_window(window)
-    return np.var(data, axis=0)
-
-
-def _ar_coefficients_1d(signal_1d: np.ndarray, order: int) -> np.ndarray:
-    if order <= 0:
-        raise ValueError("ar_order must be positive")
-    if signal_1d.shape[0] <= order:
-        raise ValueError(
-            f"window length {signal_1d.shape[0]} must be greater than ar_order {order}"
-        )
-
-    y = signal_1d[order:]
-    x = np.column_stack([signal_1d[order - lag - 1 : -lag - 1] for lag in range(order)])
-    coeffs, _, _, _ = np.linalg.lstsq(x, y, rcond=None)
-    return coeffs.astype(np.float64, copy=False)
-
-
-def feature_ar(window: np.ndarray, order: int = 7) -> np.ndarray:
-    data = _validate_window(window)
-    coeffs = [_ar_coefficients_1d(data[:, channel], order) for channel in range(data.shape[1])]
-    return np.vstack(coeffs)
-
-
-def feature_mpf(window: np.ndarray, fs: int) -> np.ndarray:
-    data = _validate_window(window)
-    if fs <= 0:
-        raise ValueError("fs must be positive")
-
-    centered = data - np.mean(data, axis=0, keepdims=True)
-    freqs = np.fft.rfftfreq(centered.shape[0], d=1.0 / fs)
-    spectrum = np.fft.rfft(centered, axis=0)
-    power = np.abs(spectrum) ** 2
-    total_power = np.sum(power, axis=0)
-    safe_power = np.where(total_power > 0.0, total_power, 1.0)
-    mpf = np.sum(freqs[:, None] * power, axis=0) / safe_power
-    mpf[total_power <= 0.0] = 0.0
-    return mpf
-
-
-def get_feature_names(
-    channel_count: int,
+def preprocess_segment(
+    segment: np.ndarray,
     *,
-    enabled_features: Iterable[str] | None = None,
-    ar_order: int = 7,
-) -> list[str]:
-    features = _normalize_features(enabled_features)
-    if channel_count <= 0:
-        raise ValueError("channel_count must be positive")
+    sample_rate: int,
+    preprocessing: str = "project_filter",
+) -> np.ndarray:
+    data = np.asarray(segment, dtype=np.float64)
+    if data.ndim != 2:
+        raise ValueError(f"segment must be 2D, got shape {data.shape}")
+    if data.shape[0] == 0:
+        return data.copy()
 
-    names: list[str] = []
-    for channel_index in range(channel_count):
-        channel_name = f"ch{channel_index + 1}"
-        for feature_name in features:
-            if feature_name == "ar":
-                for ar_index in range(ar_order):
-                    names.append(f"ar_{ar_index + 1}_{channel_name}")
-            else:
-                names.append(f"{feature_name}_{channel_name}")
-    return names
+    if preprocessing == "none":
+        return data.copy()
+    if preprocessing == "center":
+        return data - np.mean(data, axis=0, keepdims=True)
+    if preprocessing == "project_filter":
+        filtered = apply_project_filters(data, sample_rate)
+        return filtered - np.mean(filtered, axis=0, keepdims=True)
+    raise ValueError(f"unknown preprocessing mode: {preprocessing}")
+
+
+def _zero_crossings(x: np.ndarray, threshold: float = 1e-6) -> float:
+    if x.size < 2:
+        return 0.0
+    diff = np.abs(np.diff(x))
+    sign_change = x[:-1] * x[1:] < 0
+    return float(np.sum((diff > threshold) & sign_change) / x.size)
+
+
+def _slope_sign_changes(x: np.ndarray, threshold: float = 1e-6) -> float:
+    if x.size < 3:
+        return 0.0
+    diff1 = x[1:-1] - x[:-2]
+    diff2 = x[1:-1] - x[2:]
+    sign_change = diff1 * diff2 > 0
+    valid = (np.abs(diff1) > threshold) | (np.abs(diff2) > threshold)
+    return float(np.sum(sign_change & valid) / x.size)
+
+
+def _waveform_length(x: np.ndarray) -> float:
+    if x.size < 2:
+        return 0.0
+    return float(np.sum(np.abs(np.diff(x))) / x.size)
+
+
+def _frequency_features(x: np.ndarray, sample_rate: int) -> tuple[float, float]:
+    if x.size < 4 or np.allclose(x, x[0]):
+        return 0.0, 0.0
+    nperseg = min(128, x.size)
+    freq, pxx = signal.welch(x, fs=sample_rate, nperseg=nperseg)
+    power = float(np.trapezoid(pxx, freq))
+    if power <= 0:
+        return 0.0, 0.0
+    mean_freq = float(np.trapezoid(freq * pxx, freq) / power)
+    cumulative = np.cumsum(pxx)
+    median_idx = int(np.searchsorted(cumulative, cumulative[-1] / 2.0))
+    median_freq = float(freq[min(median_idx, freq.size - 1)])
+    return mean_freq, median_freq
 
 
 def extract_window_features(
     window: np.ndarray,
-    fs: int,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
     *,
-    enabled_features: Iterable[str] | None = None,
-    ar_order: int = 7,
-    zc_threshold: float = 1e-6,
-    ssc_threshold: float = 1e-6,
+    active_channels: list[int] | None = None,
 ) -> np.ndarray:
-    data = _validate_window(window)
-    features = _normalize_features(enabled_features)
-
-    per_feature: dict[str, np.ndarray] = {}
-    if "rms" in features:
-        per_feature["rms"] = feature_rms(data)
-    if "mav" in features:
-        per_feature["mav"] = feature_mav(data)
-    if "wl" in features:
-        per_feature["wl"] = feature_wl(data)
-    if "zc" in features:
-        per_feature["zc"] = feature_zc(data, threshold=zc_threshold)
-    if "ssc" in features:
-        per_feature["ssc"] = feature_ssc(data, threshold=ssc_threshold)
-    if "var" in features:
-        per_feature["var"] = feature_var(data)
-    if "ar" in features:
-        per_feature["ar"] = feature_ar(data, order=ar_order)
-    if "mpf" in features:
-        per_feature["mpf"] = feature_mpf(data, fs=fs)
-
-    rows: list[np.ndarray] = []
-    for channel_index in range(data.shape[1]):
-        channel_values: list[float] = []
-        for feature_name in features:
-            value = per_feature[feature_name]
-            if feature_name == "ar":
-                channel_values.extend(value[channel_index].tolist())
-            else:
-                channel_values.append(float(value[channel_index]))
-        rows.append(np.asarray(channel_values, dtype=np.float64))
-
-    return np.concatenate(rows)
-
-
-def extract_features_from_windows(
-    windows: np.ndarray,
-    fs: int,
-    *,
-    enabled_features: Iterable[str] | None = None,
-    ar_order: int = 7,
-    zc_threshold: float = 1e-6,
-    ssc_threshold: float = 1e-6,
-) -> tuple[np.ndarray, list[str]]:
-    data = np.asarray(windows, dtype=np.float64)
-    if data.ndim != 3:
-        raise ValueError(f"windows must be a 3D array, got shape {data.shape}")
+    data = preprocess_window(window, active_channels=active_channels)
     if data.shape[0] == 0:
-        names = get_feature_names(
-            channel_count=data.shape[2],
-            enabled_features=enabled_features,
-            ar_order=ar_order,
-        )
-        return np.empty((0, len(names)), dtype=np.float64), names
+        raise ValueError("window must not be empty")
+    if not np.isfinite(data).all():
+        raise ValueError("window contains NaN or infinite values")
 
-    names = get_feature_names(
-        channel_count=data.shape[2],
-        enabled_features=enabled_features,
-        ar_order=ar_order,
+    features: list[float] = []
+    for ch in range(data.shape[1]):
+        x = data[:, ch]
+        rectified = np.abs(x)
+        if x.size >= 21:
+            envelope = signal.savgol_filter(rectified, 21, 3, mode="interp")
+        else:
+            envelope = rectified
+        rms = float(np.sqrt(np.mean(x * x)))
+        mav = float(np.mean(rectified))
+        wl = _waveform_length(x)
+        zc = _zero_crossings(x)
+        ssc = _slope_sign_changes(x)
+        var = float(np.var(x))
+        mean_value = float(np.mean(x))
+        abs_max = float(np.max(rectified))
+        mean_freq, median_freq = _frequency_features(x, sample_rate)
+        envelope_mean = float(np.mean(envelope))
+        envelope_std = float(np.std(envelope))
+        envelope_max = float(np.max(envelope))
+        features.extend(
+            [
+                rms,
+                mav,
+                wl,
+                zc,
+                ssc,
+                var,
+                mean_value,
+                abs_max,
+                envelope_mean,
+                envelope_std,
+                envelope_max,
+                mean_freq,
+                median_freq,
+            ]
+        )
+
+    if data.shape[1] >= 2:
+        ch0 = data[:, 0]
+        ch1 = data[:, 1]
+        corr = 0.0 if np.std(ch0) == 0 or np.std(ch1) == 0 else float(np.corrcoef(ch0, ch1)[0, 1])
+        diff_rms = float(np.sqrt(np.mean((ch0 - ch1) ** 2)))
+        features.extend([corr, diff_rms])
+
+    return np.asarray(features, dtype=np.float64)
+
+
+def feature_names(channel_count: int = DEFAULT_CHANNEL_COUNT) -> list[str]:
+    names: list[str] = []
+    per_channel = [
+        "rms",
+        "mav",
+        "wl",
+        "zc",
+        "ssc",
+        "var",
+        "mean",
+        "abs_max",
+        "envelope_mean",
+        "envelope_std",
+        "envelope_max",
+        "mean_freq",
+        "median_freq",
+    ]
+    for ch in range(channel_count):
+        names.extend([f"ch{ch+1}_{name}" for name in per_channel])
+    if channel_count >= 2:
+        names.extend(["ch1_ch2_corr", "ch1_ch2_diff_rms"])
+    return names
+
+
+def windows_from_segments(
+    segments: Iterable[np.ndarray],
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_size: int = DEFAULT_WINDOW_SIZE,
+    stride: int = DEFAULT_STRIDE,
+    active_channels: list[int] | None = None,
+) -> np.ndarray:
+    windows = []
+    for segment in segments:
+        windows.extend(make_windows(segment, window_size=window_size, stride=stride))
+    if not windows:
+        channel_count = len(active_channels) if active_channels is not None else DEFAULT_CHANNEL_COUNT
+        return np.empty((0, len(feature_names(channel_count)),), dtype=np.float64)
+    return np.asarray(
+        [extract_window_features(w, sample_rate=sample_rate, active_channels=active_channels) for w in windows],
+        dtype=np.float64,
     )
-    matrix = np.vstack(
-        [
-            extract_window_features(
-                window,
-                fs,
-                enabled_features=enabled_features,
-                ar_order=ar_order,
-                zc_threshold=zc_threshold,
-                ssc_threshold=ssc_threshold,
-            )
-            for window in data
-        ]
-    )
-    return matrix, names
