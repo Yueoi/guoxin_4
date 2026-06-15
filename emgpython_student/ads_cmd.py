@@ -1,4 +1,7 @@
 # 定义一个命令指令类 AdsCmd，用于生成硬件通信的指令数据包
+from __future__ import annotations
+
+
 class AdsCmd:
     # 硬件通信地址常量：硬件版本地址
     ADDRESS_BOARD = 0x01

@@ -6,7 +6,10 @@ import time
 # 导入类型注解工具，用于标注可迭代对象类型
 from typing import Iterable
 # 导入串口通信库
-import serial
+try:
+    import serial
+except ModuleNotFoundError:
+    serial = None
 
 # 导入指令生成类：负责打包串口发送的指令
 from ads_cmd import AdsCmd
@@ -43,7 +46,13 @@ def uarts_read_parse(uarts: Iterable[serial.Serial], ads_data_list: Iterable[Ads
 # 功能：打开多个串口并初始化参数
 # ports：串口端口号列表  baudrate：波特率
 # 返回：打开好的串口对象列表
+def _require_serial():
+    if serial is None:
+        raise ModuleNotFoundError("pyserial is required for hardware collection. Install it with: pip install pyserial")
+
+
 def open_uarts(ports: list[str], baudrate: int = 256000) -> list[serial.Serial]:
+    _require_serial()
     # 存储打开的所有串口
     uarts = []
     # 遍历要打开的串口
