@@ -73,6 +73,11 @@ def train_model(
     preprocessing: str = "project_filter",
 ):
     dataset, metadata = load_dataset(dataset_path)
+    unsupported_labels = [
+        label for label in dataset.keys() if normalize_gesture_label(label) not in {"open", "grip"}
+    ]
+    if unsupported_labels:
+        raise ValueError(f"D group only supports open/grip, got labels: {unsupported_labels}")
     resolved_sample_rate = int(metadata.get("sample_rate", sample_rate))
     all_segments = [
         preprocess_segment(segment, sample_rate=resolved_sample_rate, preprocessing=preprocessing)
@@ -162,8 +167,8 @@ def train_model(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a 3-class EMG gesture model")
-    parser.add_argument("--data", default="datasets/gesture_dataset_relax_grip_open_raw.npz")
+    parser = argparse.ArgumentParser(description="Train a 2-class EMG gesture model for open/grip")
+    parser.add_argument("--data", default="datasets/gesture_dataset_demo.npz")
     parser.add_argument("--output", default="models/emg_gesture_rf.joblib")
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     parser.add_argument("--window-size", type=int, default=DEFAULT_WINDOW_SIZE)
